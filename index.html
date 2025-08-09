@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>無限列車RPG（強化版）</title>
+<style>
+  body { font-family: sans-serif; max-width: 480px; margin: auto; padding: 1em; background:#111; color:#eee; }
+  button { font-size: 1.1em; margin: 0.4em 0.3em; padding: 0.5em 1em; }
+  #log { white-space: pre-wrap; background:#222; padding:1em; height: 300px; overflow-y: auto; border-radius: 8px; }
+  .hp { color:#f44; font-weight:bold; }
+  .coin { color:#fc0; font-weight:bold; }
+</style>
+</head>
+<body>
+
+<h1>無限列車RPG（強化版）</h1>
+<div>車両: <span id="carriage">1</span></div>
+<div>HP: <span id="playerHp" class="hp"></span>  コイン: <span id="playerCoin" class="coin"></span></div>
+<div>装備 - 武器: <span id="weapon">素手</span> 防具: <span id="armor">なし</span></div>
+
+<div id="log">ゲームスタート！「進む」ボタンで次の車両へ。</div>
+
+<button id="btnAdvance">進む</button>
+<div id="actionArea"></div>
+
+<script>
+(() => {
+  // プレイヤーデータ
+  const playerMaxBaseHp = 30;
+  let playerMaxHp = playerMaxBaseHp;
+  let playerHp = playerMaxHp;
+  let playerCoin = 0;
+  let carriage = 1;
+  let inBattle = false;
+  let enemy = null; // 敵オブジェクト
+  let inShop = false;
+  let inVendor = false;
+
+  // 装備
+  const weapons = [
+    {name: '素手', atk: 2, price: 0},
+    {name: '木の棒', atk: 5, price: 50},
+    {name: '鉄の剣', atk: 10, price: 120},
+    {name: '魔法の刀', atk: 20, price: 300}
+  ];
+  const armors = [
+    {name: 'なし', def: 0, price: 0},
+    {name: '革の鎧', def: 3, price: 60},
+    {name: '鉄の鎧', def: 8, price: 150},
+    {name: '聖なる鎧', def: 15, price: 350}
+  ];
+  let currentWeapon = weapons[0];
+  let currentArmor = armors[0];
+
+  // 薬（売人）
+  const potions = [
+    {name: '小回復薬', heal: 10, price: 40},
+    {name: '大回復薬', heal: 25, price: 90}
+  ];
+  let playerPotions = { '小回復薬': 0, '大回復薬': 0 };
+
+  // 敵種とボス
+  function makeEnemy(level, isBoss = false, isFinalBoss = false) {
+    const baseHp = 15 + level * 5;
+    const baseAtk = 3 + Math.floor(level / 2);
+    const coinDrop = Math.min(100, 10 + level * 3);
+    if(isFinalBoss) {
+      return {
+        name: 'ラスボス「終焉の守護者」',
+        hp: baseHp * 5,
+        atk: baseAtk + 10,
+        coinDrop: 500,
+        isBoss: true
+      };
+    }
+    if(isBoss) {
+      return {
+        name: `ボスLv${level}`,
+        hp: baseHp * 3,
+        atk: baseAtk + 5,
+        coinDrop: coinDrop * 5,
+        isBoss: true
+      };
+    }
+    return {
+      name: `敵Lv${level}`,
+      hp: baseHp,
+      atk: baseAtk,
+      coinDrop: coinDrop,
+      isBoss: false
+    };
+  }
+
+  // UI取得
+  const logEl = document.getElementById('log');
+  const carriageEl = document.getElementById('carriage');
+  const playerHpEl = document.getElementById('playerHp');
+  const playerCoinEl = document.getElementById('playerCoin');
+  const btnAdvance = document.getElementById('btnAdvance');
+  const actionArea = document.getElementById('actionArea');
+  const weaponEl = document.getElementById('weapon');
+  const armorEl = document.getElementById('armor');
+
+  // ログ出力
+  function log(text) {
+    logEl.textContent += "\n" + text;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  // ステータス更新
+  function updateStatus() {
+    carriageEl.textContent = carriage;
+    playerHpEl.textContent = playerHp + "/" + playerMaxHp;
+    playerCoinEl.textContent = playerCoin;
+    weaponEl.textContent = currentWeapon.name;
+    armorEl.textContent = currentArmor.name;
+  }
+
+  // ランダム整数
+  function getRandomInt(max) {
+    return Math.floor(Math.random() * max);
+  }
+
+  // アクションボタンクリア
+  function clearActions() {
+    actionArea.innerHTML = '';
+  }
+
+  // 次の車両へ進む処理
+  function nextCarriage() {
+    if(inBattle || inShop || inVendor) {
+      log("戦闘や店の最中は進めません。");
+      return;
+    }
+    clearActions();
+    carriage++;
+    updateStatus();
+
+    // 50両毎ボス、300両ラスボス、301両〜無限モード
+    if(carriage === 300) {
+      startBattle(makeEnemy(Math.floor(carriage/10), false, true));
+      return;
+    }
+    if(carriage % 50 === 0) {
+      startBattle(makeEnemy(Math.floor(carriage/10), true, false));
+      return;
+    }
+
+    // 無限モードで難易度上昇（carriage > 300）
+    const level = Math.floor(carriage / 10);
+    const eventTypes = ['battle', 'hotel', 'shop', 'vendor', 'chest'];
+
+    // 無限モード難易度補正: 10ごとに強くなるレベルに加え、無限モード以降はさらに少し強化
+    let enemyLevel = level;
+    if(carriage > 300) enemyLevel += Math.floor((carriage - 300) / 20);
+
+    // イベントをランダムに選択
+    const ev = eventTypes[getRandomInt(eventTypes.length)];
+
+    switch(ev) {
+      case 'battle':
+        startBattle(makeEnemy(enemyLevel));
+        break;
+      case 'hotel':
+        hotelEvent();
+        break;
+      case 'shop':
+        shopEvent();
+        break;
+      case 'vendor':
+        vendorEvent();
+        break;
+      case 'chest':
+        chestEvent(enemyLevel);
+        break;
+    }
+  }
+
+  // 戦闘開始
+  function startBattle(enemyObj) {
+    inBattle = true;
+    enemy = enemyObj;
+    clearActions();
+    log(`敵が現れた！ ${enemy.name}（HP:${enemy.hp} 攻撃力:${enemy.atk}）`);
+    battleTurn();
+  }
+
+  // 戦闘ターン
+  function battleTurn() {
+    clearActions();
+    if(playerHp <= 0) {
+      log("あなたは倒れた…ゲームオーバー。リロードしてください。");
+      btnAdvance.disabled = true;
+      inBattle = false;
+      return;
+    }
+    if(enemy.hp <= 0) {
+      log(`敵${enemy.name}を倒した！ ${enemy.coinDrop}コインを手に入れた。`);
+      playerCoin += enemy.coinDrop;
+      inBattle = false;
+      enemy = null;
+      updateStatus();
+      log("「進む」ボタンで次の車両へ進もう。");
+      btnAdvance.disabled = false;
+      return;
+    }
+
+    log(`\nあなたのHP: ${playerHp}/${playerMaxHp}  敵${enemy.name}のHP: ${enemy.hp}`);
+    // 攻撃、防御、アイテム（回復薬）選択肢を表示
+    const atkBtn = document.createElement('button');
+    atkBtn.textContent = "攻撃";
+    atkBtn.onclick = () => {
+      // ダメージ計算
+      const baseDmg = getRandomInt(6) + currentWeapon.atk;
+      const damage = baseDmg;
+      enemy.hp -= damage;
+      log(`あなたの攻撃！${damage}のダメージを与えた。`);
+      if(enemy.hp > 0) {
+        // 敵の反撃
+        setTimeout(() => {
+          enemyAttack();
+        }, 700);
+      } else {
+        battleTurn();
+      }
+      updateStatus();
+    };
+
+    const defendBtn = document.createElement('button');
+    defendBtn.textContent = "防御";
+    defendBtn.onclick = () => {
+      log("あなたは防御態勢をとった。次の敵の攻撃を軽減する。");
+      // 敵攻撃で軽減
+      setTimeout(() => {
+        enemyAttack(true);
+      }, 700);
+      updateStatus();
+    };
+
+    const usePotionBtn = document.createElement('button');
+    usePotionBtn.textContent = "回復薬使用";
+    usePotionBtn.onclick = () => {
+      usePotion();
+    };
+
+    actionArea.appendChild(atkBtn);
+    actionArea.appendChild(defendBtn);
+    actionArea.appendChild(usePotionBtn);
+    btnAdvance.disabled = true;
+  }
+
+  // 敵の攻撃処理
+  function enemyAttack(isDefending = false) {
+    let rawDmg = getRandomInt(enemy.atk) + 1;
+    // 防具効果
+    rawDmg -= currentArmor.def;
+    if(rawDmg < 0) rawDmg = 0;
+    // 防御状態ならダメージ半減
+    if(isDefending) rawDmg = Math.floor(rawDmg / 2);
+    playerHp -= rawDmg;
+    log(`敵${enemy.name}の攻撃！${rawDmg}のダメージを受けた。`);
+    updateStatus();
+    battleTurn();
+  }
+
+  // 回復薬使用処理
+  function usePotion() {
+    clearActions();
+    // 使用可能な回復薬を表示
+    const available = Object.entries(playerPotions).filter(([name, num]) => num > 0);
+    if(available.length === 0) {
+      log("回復薬がない！");
+      battleTurn();
+      return;
+    }
+    log("使用する回復薬を選んでください。");
+    available.forEach(([name, num]) => {
+      const btn = document.createElement('button');
+      btn.textContent = `${name} (${num}個)`;
+      btn.onclick = () => {
+        playerPotions[name]--;
+        const potion = potions.find(p => p.name === name);
+        playerHp += potion.heal;
+        if(playerHp > playerMaxHp) playerHp = playerMaxHp;
+        log(`${name}を使って${potion.heal}回復した。`);
+        updateStatus();
+        battleTurn();
+      };
+      actionArea.appendChild(btn);
+    });
+  }
+
+  // ホテルイベント
+  function hotelEvent() {
+    clearActions();
+    log("ホテルに到着。HPを半分回復するには30コイン必要。");
+    log(`所持コイン: ${playerCoin}`);
+    if(playerCoin < 30) {
+      log("コインが足りない。次の車両へ進もう。");
+      btnAdvance.disabled = false;
+      return;
+    }
+    const payBtn = document.createElement('button');
+    payBtn.textContent = "30コイン支払って回復";
+    payBtn.onclick = () => {
+      playerCoin -= 30;
+      const healAmount = Math.floor(playerMaxHp / 2);
+      playerHp += healAmount;
+      if(playerHp > playerMaxHp) playerHp = playerMaxHp;
+      log(`HPが${healAmount}回復した。`);
+      updateStatus();
+      btnAdvance.disabled = false;
+      clearActions();
+    };
+    const skipBtn = document.createElement('button');
+    skipBtn.textContent = "回復しないで進む";
+    skipBtn.onclick = () => {
+      log("回復せずに進む。");
+      btnAdvance.disabled = false;
+      clearActions();
+    };
+    actionArea.appendChild(payBtn);
+    actionArea.appendChild(skipBtn);
+  }
+
+  // ショップイベント
+  function shopEvent() {
+    clearActions();
+    log("ショップに到着。装備を購入できます。");
+    log(`所持コイン: ${playerCoin}`);
+    inShop = true;
+
+    weapons.forEach(w => {
+      if(w.price === 0) return; // 素手は買えない
+      const btn = document.createElement('button');
+      btn.textContent = `${w.name} 攻撃力:${w.atk} 価格:${w.price}コイン`;
+      btn.onclick = () => {
+        buyWeapon(w);
+      };
+      actionArea.appendChild(btn);
+    });
+    armors.forEach(a => {
+      if(a.price === 0) return; // なしは買えない
+      const btn = document.createElement('button');
+      btn.textContent = `${a.name} 防御力:${a.def} 価格:${a.price}コイン`;
+      btn.onclick = () => {
+        buyArmor(a);
+      };
+      actionArea.appendChild(btn);
+    });
+
+    const leaveBtn = document.createElement('button');
+    leaveBtn.textContent = "店を出る";
+    leaveBtn.onclick = () => {
+      inShop = false;
+      clearActions();
+      log("ショップを出た。");
+      btnAdvance.disabled = false;
+    };
+    actionArea.appendChild(leaveBtn);
+  }
+
+  function buyWeapon(w) {
+    if(playerCoin < w.price) {
+      log("コインが足りない！");
+      return;
+    }
+    playerCoin -= w.price;
+    currentWeapon = w;
+    log(`${w.name}を購入し装備した！`);
+    updateStatus();
+  }
+  function buyArmor(a) {
+    if(playerCoin < a.price) {
+      log("コインが足りない！");
+      return;
+    }
+    playerCoin -= a.price;
+    currentArmor = a;
+    log(`${a.name}を購入し装備した！`);
+    updateStatus();
+  }
+
+  // 売人イベント
+  function vendorEvent() {
+    clearActions();
+    log("売人に出会った。回復薬を販売している。");
+    log(`所持コイン: ${playerCoin}`);
+    inVendor = true;
+
+    potions.forEach(p => {
+      const btn = document.createElement('button');
+      btn.textContent = `${p.name} 回復量:${p.heal} 価格:${p.price}コイン`;
+      btn.onclick = () => {
+        buyPotion(p);
+      };
+      actionArea.appendChild(btn);
+    });
+
+    const leaveBtn = document.createElement('button');
+    leaveBtn.textContent = "売人から離れる";
+    leaveBtn.onclick = () => {
+      inVendor = false;
+      clearActions();
+      log("売人から離れた。");
+      btnAdvance.disabled = false;
+    };
+    actionArea.appendChild(leaveBtn);
+  }
+
+  function buyPotion(p) {
+    if(playerCoin < p.price) {
+      log("コインが足りない！");
+      return;
+    }
+    playerCoin -= p.price;
+    playerPotions[p.name]++;
+    log(`${p.name}を購入した。所持数: ${playerPotions[p.name]}`);
+    updateStatus();
+  }
+
+  // 宝箱イベント
+  function chestEvent(enemyLevel) {
+    clearActions();
+    log("宝箱を発見！中身を確認…");
+
+    // 50%で敵出現、50%でアイテム
+    if(getRandomInt(2) === 0) {
+      // 敵戦
+      log("宝箱に潜んでいた敵が飛び出した！");
+      startBattle(makeEnemy(enemyLevel));
+    } else {
+      // アイテム（装備か回復薬）
+      const rand = getRandomInt(3);
+      if(rand === 0) {
+        // 武器ゲット（ランダム）
+        const w = weapons[getRandomInt(weapons.length)];
+        if(w.price === 0) {
+          log("素手の武器を手に入れた。");
+        } else {
+          currentWeapon = w;
+          log(`宝箱から${w.name}を手に入れた！即装備した。`);
+        }
+      } else if(rand === 1) {
+        // 防具ゲット
+        const a = armors[getRandomInt(armors.length)];
+        if(a.price === 0) {
+          log("何も入っていなかった。");
+        } else {
+          currentArmor = a;
+          log(`宝箱から${a.name}を手に入れた！即装備した。`);
+        }
+      } else {
+        // 回復薬ゲット
+        const p = potions[getRandomInt(potions.length)];
+        playerPotions[p.name]++;
+        log(`宝箱から${p.name}を手に入れた！`);
+      }
+      updateStatus();
+      btnAdvance.disabled = false;
+    }
+  }
+
+  // 初期化
+  function
